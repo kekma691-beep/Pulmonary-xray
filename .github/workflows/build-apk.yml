@@ -38,6 +38,41 @@ jobs:
           mkdir -p app/libs
           mkdir -p app/src/main/assets
 
+      - name: Ensure debug.keystore exists for debugConfig
+        run: |
+          if [ ! -f debug.keystore ]; then
+            echo "Generating debug.keystore matching app/build.gradle.kts debugConfig..."
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Ensure release keystore exists (if release build without secrets)
+        if: "${{ inputs.build_type == 'release' }}"
+        env:
+          KEYSTORE_PATH: ${{ secrets.KEYSTORE_PATH }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'pulsexray123' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'pulsexray123' }}
+        run: |
+          if [ -z "${KEYSTORE_PATH}" ] && [ ! -f my-upload-key.jks ]; then
+            echo "No release keystore secrets found; generating temporary my-upload-key.jks..."
+            keytool -genkeypair -noprompt \
+              -keystore my-upload-key.jks \
+              -storepass "${STORE_PASSWORD}" \
+              -alias upload \
+              -keypass "${KEY_PASSWORD}" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Pulse Xray,O=Pulse,C=US"
+          fi
+
       - name: Download latest libv2ray.aar (AndroidLibXrayLite)
         run: |
           set -euo pipefail
@@ -71,12 +106,12 @@ jobs:
         if: "${{ github.event_name == 'push' || inputs.build_type == 'debug' }}"
         run: ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Build Release APK (unsigned if keystore secrets unset)
+      - name: Build Release APK
         if: "${{ inputs.build_type == 'release' }}"
         env:
-          KEYSTORE_PATH: ${{ secrets.KEYSTORE_PATH }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_PATH: ${{ secrets.KEYSTORE_PATH || format('{0}/my-upload-key.jks', github.workspace) }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'pulsexray123' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'pulsexray123' }}
         run: ./gradlew :app:assembleRelease --stacktrace
 
       - name: Upload Debug APK artifact

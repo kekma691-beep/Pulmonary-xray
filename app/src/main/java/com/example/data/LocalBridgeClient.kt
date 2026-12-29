@@ -211,7 +211,7 @@ class LocalBridgeClient {
         } else null
 
         val expiresLabel = if (expireSec != null && expireSec > 0L) {
-            val fmt = SimpleDateFormat("dd MMM yyyy", Locale("ru"))
+            val fmt = SimpleDateFormat("dd MMM yyyy", Locale.forLanguageTag("ru"))
             "до ${fmt.format(Date(expireSec * 1000L))}"
         } else null
 

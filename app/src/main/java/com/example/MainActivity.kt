@@ -26,11 +26,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AltRoute
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
+import androidx.compose.material.icons.automirrored.rounded.AltRoute
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.rounded.AltRoute
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Settings
@@ -173,7 +173,7 @@ private fun PulseXrayApp(viewModel: PulseViewModel) {
                     val icon = when (tab) {
                         AppTab.HOME -> if (selected) Icons.Rounded.Home else Icons.Outlined.Home
                         AppTab.SERVERS -> if (selected) Icons.Rounded.Dns else Icons.Outlined.Dns
-                        AppTab.ROUTES -> if (selected) Icons.Rounded.AltRoute else Icons.Outlined.AltRoute
+                        AppTab.ROUTES -> if (selected) Icons.AutoMirrored.Rounded.AltRoute else Icons.AutoMirrored.Outlined.AltRoute
                         AppTab.SETTINGS -> if (selected) Icons.Rounded.Settings else Icons.Outlined.Settings
                     }
                     NavigationBarItem(
