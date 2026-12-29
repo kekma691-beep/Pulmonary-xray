@@ -1,0 +1,6 @@
+{
+  "name": "Pulse Xray",
+  "description": "VPN-клиент для Xray-core в стиле Material 3 Expressive: живой монитор трафика, парсер VLESS/Reality/XHTTP, генератор Xray JSON, маршрутизация, Split Tunneling и локальный мост API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
