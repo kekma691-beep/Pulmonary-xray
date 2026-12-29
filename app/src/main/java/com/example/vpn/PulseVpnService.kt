@@ -171,7 +171,11 @@ class PulseVpnService : VpnService() {
                 tunInterface = pfd
                 val tunFd = pfd.fd
 
-                val coreResult = engineManager.startCore(request.configJson, tunFd)
+                val coreResult = engineManager.startCore(
+                    configJson = request.configJson,
+                    tunFd = tunFd,
+                    onProtectFd = { fd -> protect(fd) },
+                )
                 val nowElapsed = SystemClock.elapsedRealtime()
 
                 val (coreActive, coreType, detail) = when (coreResult) {
@@ -207,8 +211,10 @@ class PulseVpnService : VpnService() {
                 }
 
                 startTrafficStatsLoop()
-            } catch (ex: Exception) {
-                Log.e(TAG, "Failed to start VPN tunnel", ex)
+            } catch (ex: Throwable) {
+                val root = XrayEngineManager.unwrapThrowable(ex)
+                val detail = XrayEngineManager.formatThrowable(root)
+                Log.e(TAG, "Failed to start VPN tunnel -> $detail", root)
                 closeTunQuietly()
                 engineManager.stopCore()
                 _serviceState.update {
@@ -216,7 +222,7 @@ class PulseVpnService : VpnService() {
                         status = ConnectionStatus.ERROR,
                         tunEstablished = false,
                         coreEngineActive = false,
-                        statusDetailRu = "Ошибка VPN: ${ex.message ?: ex.javaClass.simpleName}",
+                        statusDetailRu = "Ошибка VPN: $detail",
                     )
                 }
                 stopForegroundAndSelf()

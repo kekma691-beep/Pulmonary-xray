@@ -4,12 +4,11 @@ import com.example.data.DohProvider
 import com.example.data.RoutingConfig
 import com.example.data.RoutingMode
 import com.example.data.ServerNode
-import com.example.data.SplitTunnelMode
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Generates a complete, valid Xray-core JSON configuration for SOCKS5/HTTP inbounds,
+ * Generates a complete, valid Xray-core v25/v26 JSON configuration for SOCKS5/HTTP inbounds,
  * VLESS outbounds (Reality / TLS / None over TCP / WS / gRPC / XHTTP), DoH DNS, and routing rules.
  */
 object XrayConfigGenerator {
@@ -20,35 +19,59 @@ object XrayConfigGenerator {
         DohProvider.QUAD9 -> "9.9.9.9"
     }
 
+    /**
+     * Validates critical VLESS / REALITY fields before passing the config to libv2ray.aar.
+     * Returns a Russian error description if invalid, or null if valid.
+     */
+    fun validateServer(server: ServerNode): String? {
+        if (server.address.trim().isEmpty()) {
+            return "Не указан адрес сервера"
+        }
+        if (server.port !in 1..65535) {
+            return "Некорректный порт сервера: ${server.port}"
+        }
+        if (server.uuid.trim().isEmpty()) {
+            return "Не указан UUID пользователя для VLESS"
+        }
+        if (server.security.equals("reality", ignoreCase = true) && server.publicKey.trim().isEmpty()) {
+            return "Для REALITY требуется publicKey (pbk)"
+        }
+        return null
+    }
+
     fun generate(
         server: ServerNode,
         routing: RoutingConfig,
         socksPort: Int = 10808,
         httpPort: Int = 10809,
+        includeGeoRules: Boolean = true,
     ): String {
         val root = JSONObject()
 
+        root.put("log", JSONObject().put("loglevel", "warning"))
+        root.put("stats", JSONObject())
         root.put(
-            "log",
-            JSONObject()
-                .put("loglevel", "warning")
-                .put("access", "")
-                .put("error", "")
+            "policy",
+            JSONObject().put(
+                "system",
+                JSONObject()
+                    .put("statsOutboundUplink", true)
+                    .put("statsOutboundDownlink", true)
+            )
         )
-
-        root.put("dns", buildDnsBlock(routing))
+        root.put("dns", buildDnsBlock(routing, includeGeoRules))
         root.put("inbounds", buildInboundsBlock(socksPort, httpPort))
         root.put("outbounds", buildOutboundsBlock(server))
-        root.put("routing", buildRoutingBlock(routing))
+        root.put("routing", buildRoutingBlock(routing, includeGeoRules))
 
         return root.toString(2)
     }
 
-    private fun buildDnsBlock(routing: RoutingConfig): JSONObject {
+    private fun buildDnsBlock(routing: RoutingConfig, includeGeoRules: Boolean): JSONObject {
         val servers = JSONArray()
         if (routing.smartDnsEnabled) {
             servers.put(routing.dohProvider.url)
-            if (routing.bypassRu) {
+            if (routing.bypassRu && includeGeoRules) {
                 servers.put(
                     JSONObject()
                         .put("address", "77.88.8.8")
@@ -95,55 +118,69 @@ object XrayConfigGenerator {
     }
 
     private fun buildOutboundsBlock(server: ServerNode): JSONArray {
+        val address = server.address.trim()
+        val uuid = server.uuid.trim()
+        val security = server.security.trim().lowercase().ifBlank { "none" }
+        val transport = server.transport.trim().lowercase().ifBlank { "tcp" }
+        val sni = server.sni.trim().ifBlank { address }
+        val fingerprint = server.fingerprint.trim().ifBlank { "chrome" }
+        val publicKey = server.publicKey.trim()
+        val shortId = server.shortId.trim()
+        val path = server.path.trim().ifBlank { "/" }
+        val host = server.host.trim()
+        val flow = server.flow.trim()
+        val serviceName = server.serviceName.trim().ifBlank { "grpc" }
+        val xhttpMode = server.xhttpMode.trim().ifBlank { "auto" }
+
         val userObj = JSONObject()
-            .put("id", server.uuid)
+            .put("id", uuid)
             .put("encryption", "none")
             .put("level", 8)
-        if (server.flow.isNotBlank()) {
-            userObj.put("flow", server.flow)
+
+        // Xray-core only permits XTLS Vision flow over TCP with TLS or REALITY
+        if (flow.isNotEmpty() && transport == "tcp" && (security == "reality" || security == "tls")) {
+            userObj.put("flow", flow)
         }
 
         val streamSettings = JSONObject()
-            .put("network", server.transport.lowercase())
-            .put("security", server.security.lowercase())
+            .put("network", if (transport == "splithttp") "xhttp" else transport)
+            .put("security", security)
 
-        when (server.security.lowercase()) {
+        when (security) {
             "reality" -> {
-                streamSettings.put(
-                    "realitySettings",
-                    JSONObject()
-                        .put("show", false)
-                        .put("fingerprint", server.fingerprint.ifBlank { "chrome" })
-                        .put("serverName", server.sni.ifBlank { server.address })
-                        .put("publicKey", server.publicKey)
-                        .put("shortId", server.shortId)
-                        .put("spiderX", "/")
-                )
+                val realityObj = JSONObject()
+                    .put("show", false)
+                    .put("fingerprint", fingerprint)
+                    .put("serverName", sni)
+                    .put("publicKey", publicKey)
+                    .put("shortId", shortId)
+                    .put("spiderX", "/")
+                streamSettings.put("realitySettings", realityObj)
             }
             "tls" -> {
-                streamSettings.put(
-                    "tlsSettings",
-                    JSONObject()
-                        .put("serverName", server.sni.ifBlank { server.address })
-                        .put("fingerprint", server.fingerprint.ifBlank { "chrome" })
-                        .put("allowInsecure", false)
-                        .put("alpn", JSONArray().put("h2").put("http/1.1"))
-                )
+                // Note: allowInsecure was permanently removed in Xray-core v26
+                val tlsObj = JSONObject()
+                    .put("serverName", sni)
+                    .put("fingerprint", fingerprint)
+                    .put("alpn", JSONArray().put("h2").put("http/1.1"))
+                streamSettings.put("tlsSettings", tlsObj)
             }
         }
 
-        when (server.transport.lowercase()) {
+        when (transport) {
             "xhttp", "splithttp" -> {
                 val xhttp = JSONObject()
-                    .put("path", server.path.ifBlank { "/" })
-                    .put("mode", server.xhttpMode.ifBlank { "auto" })
-                if (server.host.isNotBlank()) xhttp.put("host", server.host)
+                    .put("path", path)
+                    .put("mode", xhttpMode)
+                if (host.isNotEmpty()) {
+                    xhttp.put("host", host)
+                }
                 streamSettings.put("xhttpSettings", xhttp)
             }
             "ws" -> {
-                val ws = JSONObject().put("path", server.path.ifBlank { "/" })
-                if (server.host.isNotBlank()) {
-                    ws.put("headers", JSONObject().put("Host", server.host))
+                val ws = JSONObject().put("path", path)
+                if (host.isNotEmpty()) {
+                    ws.put("headers", JSONObject().put("Host", host))
                 }
                 streamSettings.put("wsSettings", ws)
             }
@@ -151,7 +188,7 @@ object XrayConfigGenerator {
                 streamSettings.put(
                     "grpcSettings",
                     JSONObject()
-                        .put("serviceName", server.serviceName.ifBlank { "grpc" })
+                        .put("serviceName", serviceName)
                         .put("multiMode", true)
                 )
             }
@@ -172,8 +209,8 @@ object XrayConfigGenerator {
                     "vnext",
                     JSONArray().put(
                         JSONObject()
-                            .put("address", server.address)
-                            .put("port", server.port)
+                            .put("address", address)
+                            .put("port", server.port.coerceIn(1, 65535))
                             .put("users", JSONArray().put(userObj))
                     )
                 )
@@ -194,10 +231,10 @@ object XrayConfigGenerator {
         return JSONArray().put(proxy).put(direct).put(block)
     }
 
-    private fun buildRoutingBlock(routing: RoutingConfig): JSONObject {
+    private fun buildRoutingBlock(routing: RoutingConfig, includeGeoRules: Boolean): JSONObject {
         val rules = JSONArray()
 
-        if (routing.blockAds) {
+        if (routing.blockAds && includeGeoRules) {
             rules.put(
                 JSONObject()
                     .put("type", "field")
@@ -226,12 +263,14 @@ object XrayConfigGenerator {
                 )
             }
             RoutingMode.GLOBAL -> {
-                rules.put(
-                    JSONObject()
-                        .put("type", "field")
-                        .put("ip", JSONArray().put("geoip:private"))
-                        .put("outboundTag", "direct")
-                )
+                if (includeGeoRules) {
+                    rules.put(
+                        JSONObject()
+                            .put("type", "field")
+                            .put("ip", JSONArray().put("geoip:private"))
+                            .put("outboundTag", "direct")
+                    )
+                }
                 rules.put(
                     JSONObject()
                         .put("type", "field")
@@ -240,41 +279,33 @@ object XrayConfigGenerator {
                 )
             }
             RoutingMode.RULE -> {
-                rules.put(
-                    JSONObject()
-                        .put("type", "field")
-                        .put("ip", JSONArray().put("geoip:private"))
-                        .put("outboundTag", "direct")
-                )
-                if (routing.bypassRu) {
+                if (includeGeoRules) {
                     rules.put(
                         JSONObject()
                             .put("type", "field")
-                            .put("domain", JSONArray().put("geosite:category-ru"))
+                            .put("ip", JSONArray().put("geoip:private"))
                             .put("outboundTag", "direct")
                     )
-                    rules.put(
-                        JSONObject()
-                            .put("type", "field")
-                            .put("ip", JSONArray().put("geoip:ru"))
-                            .put("outboundTag", "direct")
-                    )
+                    if (routing.bypassRu) {
+                        rules.put(
+                            JSONObject()
+                                .put("type", "field")
+                                .put("domain", JSONArray().put("geosite:category-ru"))
+                                .put("outboundTag", "direct")
+                        )
+                        rules.put(
+                            JSONObject()
+                                .put("type", "field")
+                                .put("ip", JSONArray().put("geoip:ru"))
+                                .put("outboundTag", "direct")
+                        )
+                    }
                 }
             }
         }
 
-        val selectedPackages = routing.splitApps.filter { it.selected }.map { it.packageName }
-        if (selectedPackages.isNotEmpty()) {
-            rules.put(
-                JSONObject()
-                    .put("type", "field")
-                    .put("process", JSONArray(selectedPackages))
-                    .put(
-                        "outboundTag",
-                        if (routing.splitTunnelMode == SplitTunnelMode.BYPASS) "direct" else "proxy"
-                    )
-            )
-        }
+        // Split Tunneling on Android is enforced at the OS level via VpnService.Builder
+        // (addAllowedApplication / addDisallowedApplication) rather than Xray process rules.
 
         return JSONObject()
             .put("domainStrategy", "IPIfNonMatch")

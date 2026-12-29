@@ -162,6 +162,7 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = state.settings.localApiUrl,
                     onValueChange = onUpdateLocalApiUrl,
+                    enabled = state.settings.preferLocalApi,
                     label = { Text("Адрес локального API") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFontFamily),
@@ -192,7 +193,7 @@ fun SettingsScreen(
                     )
                     FilledTonalButton(
                         onClick = onProbeBridge,
-                        enabled = !state.isProbingBridge,
+                        enabled = state.settings.preferLocalApi && !state.isProbingBridge,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.testTag("probe_bridge_button"),
                     ) {

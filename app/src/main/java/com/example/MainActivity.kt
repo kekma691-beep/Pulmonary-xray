@@ -40,6 +40,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -147,7 +148,13 @@ private fun PulseXrayApp(viewModel: PulseViewModel) {
 
     LaunchedEffect(state.snackbarMessage) {
         val msg = state.snackbarMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
+        val isErrorMsg = msg.startsWith("Ошибка", ignoreCase = true) ||
+            msg.startsWith("Некорректный", ignoreCase = true) ||
+            state.connectionStatus == ConnectionStatus.ERROR
+        snackbarHostState.showSnackbar(
+            message = msg,
+            duration = if (isErrorMsg) SnackbarDuration.Long else SnackbarDuration.Short,
+        )
         viewModel.clearSnackbar()
     }
 

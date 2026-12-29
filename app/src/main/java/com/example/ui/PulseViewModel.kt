@@ -90,6 +90,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     private var sessionTimerJob: Job? = null
     private var pingJob: Job? = null
     private var previousServiceStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED
+    private var previousErrorDetail: String = ""
 
     init {
         val loaded = repository.loadState()
@@ -100,6 +101,14 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             else -> CoreMode.TUN_ONLY
         }
         val detectedVersion = engineInspector.getCoreVersionString()
+        val initialBridgeMessage = if (loaded.settings.preferLocalApi) {
+            "Проверка локального эндпоинта..."
+        } else {
+            when (detectedBinary) {
+                CoreBinaryType.NONE -> "Встроенное ядро не найдено (режим TUN)"
+                else -> "Встроенное ядро активно (${detectedBinary.labelRu})"
+            }
+        }
 
         _uiState.update {
             it.copy(
@@ -110,6 +119,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                 settings = loaded.settings.copy(xrayVersion = detectedVersion),
                 coreBinaryType = detectedBinary,
                 coreMode = initialCoreMode,
+                bridgeStatusMessage = initialBridgeMessage,
             )
         }
 
@@ -125,7 +135,14 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             PulseVpnService.serviceState.collect { svc ->
                 val resolvedCoreMode = when {
-                    _uiState.value.settings.preferLocalApi && _uiState.value.coreMode == CoreMode.LOCAL_API -> CoreMode.LOCAL_API
+                    !_uiState.value.settings.preferLocalApi -> {
+                        if (svc.coreBinaryType != CoreBinaryType.NONE || engineInspector.detectBinary() != CoreBinaryType.NONE) {
+                            CoreMode.EMBEDDED_CORE
+                        } else {
+                            CoreMode.TUN_ONLY
+                        }
+                    }
+                    _uiState.value.coreMode == CoreMode.LOCAL_API -> CoreMode.LOCAL_API
                     svc.coreBinaryType != CoreBinaryType.NONE -> CoreMode.EMBEDDED_CORE
                     else -> CoreMode.TUN_ONLY
                 }
@@ -145,7 +162,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                     state.copy(
                         connectionStatus = svc.status,
                         coreMode = resolvedCoreMode,
-                        coreBinaryType = svc.coreBinaryType,
+                        coreBinaryType = if (svc.coreBinaryType != CoreBinaryType.NONE) svc.coreBinaryType else state.coreBinaryType,
                         vpnStatusDetail = svc.statusDetailRu,
                         currentDownloadKbps = svc.rxKbps,
                         currentUploadKbps = svc.txKbps,
@@ -157,6 +174,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
                 // Manage real elapsed timer synced to connectedSinceElapsedMs
                 if (svc.status == ConnectionStatus.CONNECTED && previousServiceStatus != ConnectionStatus.CONNECTED) {
+                    previousErrorDetail = ""
                     startRealSessionTimer(svc.connectedSinceElapsedMs)
                     refreshOutgoingIp(silent = true)
                     if (svc.statusDetailRu.isNotBlank()) {
@@ -166,10 +184,16 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                     sessionTimerJob?.cancel()
                     _uiState.update { it.copy(sessionSeconds = 0L) }
                     refreshOutgoingIp(silent = true)
-                } else if (svc.status == ConnectionStatus.ERROR && previousServiceStatus != ConnectionStatus.ERROR) {
-                    if (svc.statusDetailRu.isNotBlank()) {
-                        showToast(svc.statusDetailRu)
-                    }
+                }
+
+                if (svc.status == ConnectionStatus.ERROR &&
+                    svc.statusDetailRu.isNotBlank() &&
+                    (previousServiceStatus != ConnectionStatus.ERROR || svc.statusDetailRu != previousErrorDetail)
+                ) {
+                    previousErrorDetail = svc.statusDetailRu
+                    showToast(svc.statusDetailRu)
+                } else if (svc.status == ConnectionStatus.CONNECTING) {
+                    previousErrorDetail = ""
                 }
                 previousServiceStatus = svc.status
             }
@@ -256,10 +280,27 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        triggerHaptic(heavy = true)
-        val configJson = XrayConfigGenerator.generate(active, state.routing)
+        val validationError = XrayConfigGenerator.validateServer(active)
+        if (validationError != null) {
+            _uiState.update {
+                it.copy(
+                    connectionStatus = ConnectionStatus.ERROR,
+                    vpnStatusDetail = "Некорректный конфиг: $validationError",
+                )
+            }
+            showToast("Некорректный конфиг: $validationError")
+            return
+        }
 
-        // Optionally push config to external Local API bridge if enabled
+        triggerHaptic(heavy = true)
+        val hasGeo = engineInspector.hasGeoAssets()
+        val configJson = XrayConfigGenerator.generate(
+            server = active,
+            routing = state.routing,
+            includeGeoRules = hasGeo,
+        )
+
+        // Never call http://127.0.0.1:9090 unless the Local API toggle is explicitly enabled
         if (state.settings.preferLocalApi) {
             viewModelScope.launch {
                 val pushed = networkClient.sendConfig(state.settings.localApiUrl, configJson)
@@ -759,6 +800,24 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun probeLocalBridge(silent: Boolean = false) {
+        if (!_uiState.value.settings.preferLocalApi) {
+            val detected = engineInspector.detectBinary()
+            val fallbackMode = if (detected != CoreBinaryType.NONE) CoreMode.EMBEDDED_CORE else CoreMode.TUN_ONLY
+            val msg = if (detected != CoreBinaryType.NONE) {
+                "Встроенное ядро активно (${detected.labelRu})"
+            } else {
+                "Включите тумблер для проверки внешнего API"
+            }
+            _uiState.update {
+                it.copy(
+                    coreMode = fallbackMode,
+                    coreBinaryType = detected,
+                    bridgeStatusMessage = msg,
+                )
+            }
+            if (!silent) showToast(msg)
+            return
+        }
         if (_uiState.value.isProbingBridge) return
         viewModelScope.launch {
             _uiState.update { it.copy(isProbingBridge = true) }
