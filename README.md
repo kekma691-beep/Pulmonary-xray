@@ -1,5 +1,10 @@
 # Pulse Xray
 
+<img width="2688" height="1512" alt="1798577751871" src="https://github.com/user-attachments/assets/facf5952-d3dc-47ed-b9dd-92f2488acd4c" />
+
+
+
+
 [🇬🇧 English](#english) | [🇷🇺 Русский](#russian)
 
 ---
