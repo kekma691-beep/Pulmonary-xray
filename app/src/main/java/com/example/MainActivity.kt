@@ -63,6 +63,7 @@ import com.example.data.ConnectionStatus
 import com.example.ui.PulseViewModel
 import com.example.ui.components.AddConfigDialog
 import com.example.ui.components.BackupJsonDialog
+import com.example.ui.components.LogsSheetDialog
 import com.example.ui.components.QrScannerDialog
 import com.example.ui.components.ServerPickerSheet
 import com.example.ui.components.XrayJsonDialog
@@ -98,6 +99,7 @@ private fun PulseXrayApp(viewModel: PulseViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     var backupDialogMode by remember { mutableStateOf<String?>(null) } // "export" | "import" | null
     var exportedJson by remember { mutableStateOf("") }
+    var logsDialogOpen by remember { mutableStateOf(false) }
 
     // VPN permission launcher
     val vpnPrepareLauncher = rememberLauncherForActivityResult(
@@ -284,6 +286,7 @@ private fun PulseXrayApp(viewModel: PulseViewModel) {
                                 exportedJson = ""
                                 backupDialogMode = "import"
                             },
+                            onOpenLogs = { logsDialogOpen = true },
                         )
                     }
                 }
@@ -351,5 +354,9 @@ private fun PulseXrayApp(viewModel: PulseViewModel) {
             },
             onCopied = {},
         )
+    }
+
+    if (logsDialogOpen) {
+        LogsSheetDialog(onDismiss = { logsDialogOpen = false })
     }
 }

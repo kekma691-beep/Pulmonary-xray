@@ -23,9 +23,10 @@ sealed interface CoreStartResult {
 /**
  * Manages lifecycle of the embedded Xray-core native library (libv2ray.aar / libxray.aar).
  *
- * Uses reflection adapters so the app compiles cleanly without binary .aar files present,
- * and activates the full Xray packet engine automatically as soon as libv2ray.aar or
- * libxray.aar is placed into app/libs/ (and geoip.dat/geosite.dat into app/src/main/assets/).
+ * For 2dust/AndroidLibXrayLite v26.12.22+, CoreController.startLoop(configJson, tunFd)
+ * exports xray.tun.fd to Xray-core so the native "protocol": "tun" inbound processes
+ * raw IP packets directly from VpnService's ParcelFileDescriptor without an external
+ * tun2socks binary.
  */
 class XrayEngineManager(private val context: Context) {
 
@@ -77,24 +78,30 @@ class XrayEngineManager(private val context: Context) {
         stopCore()
 
         if (configJson.isBlank()) {
+            LogManager.error(TAG, "Empty Xray JSON config")
             return CoreStartResult.Failed("Ошибка запуска libv2ray: пустой JSON-конфиг Xray")
         }
 
         val assetsDir = prepareGeoAssets()
         val geoipReady = File(assetsDir, "geoip.dat").let { it.exists() && it.length() > 0L }
         val geositeReady = File(assetsDir, "geosite.dat").let { it.exists() && it.length() > 0L }
+        val hasTunInbound = configJson.contains("\"protocol\": \"tun\"") ||
+            configJson.contains("\"protocol\":\"tun\"")
         val detected = detectBinary()
-        Log.i(
+
+        LogManager.info(
             TAG,
-            "Starting Xray binary=$detected, tunFd=$tunFd, assetsDir=${assetsDir.absolutePath}, " +
+            "startCore binary=$detected, tunFd=$tunFd, tunInbound=$hasTunInbound, " +
+                "socks=127.0.0.1:${XrayConfigGenerator.DEFAULT_SOCKS_PORT}, " +
                 "geoip=$geoipReady, geosite=$geositeReady, configLen=${configJson.length}"
         )
 
         return when (detected) {
-            CoreBinaryType.LIBV2RAY -> startLibv2ray(configJson, tunFd, assetsDir, onProtectFd)
+            CoreBinaryType.LIBV2RAY -> startLibv2ray(configJson, tunFd, assetsDir, hasTunInbound, onProtectFd)
             CoreBinaryType.LIBXRAY -> startLibxray(configJson, tunFd, assetsDir)
             CoreBinaryType.NONE -> {
                 activeEngineType = CoreBinaryType.NONE
+                LogManager.warn(TAG, "No .aar binary found; running in TUN-only mode")
                 CoreStartResult.TunOnly(
                     "Системный TUN поднят. Поместите libv2ray.aar или libxray.aar в app/libs/ для маршрутизации пакетов."
                 )
@@ -106,12 +113,16 @@ class XrayEngineManager(private val context: Context) {
         configJson: String,
         tunFd: Int,
         assetsDir: File,
+        hasTunInbound: Boolean,
         onProtectFd: (Int) -> Boolean,
     ): CoreStartResult {
         var currentStep = "Class.forName(libv2ray.Libv2ray)"
         return try {
             val libClass = Class.forName("libv2ray.Libv2ray")
-            Log.d(TAG, "Libv2ray methods: ${describeMethods(libClass.methods, setOf("initCoreEnv", "newCoreController", "newV2RayPoint", "checkVersionX"))}")
+            LogManager.info(
+                TAG,
+                "Libv2ray API: ${describeMethods(libClass.methods, setOf("initCoreEnv", "newCoreController", "newV2RayPoint", "checkVersionX", "testConfig"))}"
+            )
 
             // 1. Initialize geoip/geosite directory and core env before creating CoreController
             currentStep = "initCoreEnv"
@@ -128,14 +139,14 @@ class XrayEngineManager(private val context: Context) {
 
             if (initEnvMethod != null) {
                 if (initEnvMethod.parameterCount == 2) {
-                    Log.i(TAG, "Calling Libv2ray.initCoreEnv(${assetsDir.absolutePath}, \"\")")
+                    LogManager.info(TAG, "Calling initCoreEnv(${assetsDir.absolutePath}, \"\")")
                     initEnvMethod.invoke(null, assetsDir.absolutePath, "")
                 } else {
-                    Log.i(TAG, "Calling Libv2ray.initCoreEnv(${assetsDir.absolutePath})")
+                    LogManager.info(TAG, "Calling initCoreEnv(${assetsDir.absolutePath})")
                     initEnvMethod.invoke(null, assetsDir.absolutePath)
                 }
             } else {
-                Log.w(TAG, "Libv2ray.initCoreEnv not found; continuing without explicit env init")
+                LogManager.warn(TAG, "Libv2ray.initCoreEnv not found; continuing")
             }
 
             // 2. AndroidLibXrayLite API: Libv2ray.newCoreController(CoreCallbackHandler)
@@ -146,15 +157,15 @@ class XrayEngineManager(private val context: Context) {
             if (newControllerMethod != null) {
                 currentStep = "newCoreController"
                 val handlerType = newControllerMethod.parameterTypes[0]
-                Log.d(TAG, "CoreCallbackHandler=${handlerType.name}, methods=${describeMethods(handlerType.methods)}")
+                LogManager.info(TAG, "CoreCallbackHandler=${handlerType.name} [${describeMethods(handlerType.methods)}]")
                 val callbackProxy = createCallbackProxy(handlerType, onProtectFd)
                 val controller = newControllerMethod.invoke(null, callbackProxy)
-                    ?: return CoreStartResult.Failed("Ошибка запуска libv2ray: newCoreController вернул null")
+                    ?: return CoreStartResult.Failed("Ошибка libv2ray [newCoreController]: вернул null")
 
-                // 3. Dynamically select startLoop overload — prefer (String, int/long) so tunFd is passed
+                // 3. Dynamically select startLoop overload — prefer (String, int/long) so tunFd is passed as xray.tun.fd
                 currentStep = "startLoop"
                 val startLoopCandidates = controller.javaClass.methods.filter { it.name == "startLoop" }
-                Log.i(TAG, "Available startLoop overloads: ${describeMethods(startLoopCandidates.toTypedArray())}")
+                LogManager.info(TAG, "startLoop overloads: ${describeMethods(startLoopCandidates.toTypedArray())}")
 
                 val twoArgMethod = startLoopCandidates.firstOrNull { method ->
                     method.parameterCount == 2 &&
@@ -169,11 +180,17 @@ class XrayEngineManager(private val context: Context) {
                 when {
                     twoArgMethod != null -> {
                         val fdArg: Any = convertNumericArg(tunFd, twoArgMethod.parameterTypes[1])
-                        Log.i(TAG, "Invoking ${formatSignature(twoArgMethod)} with tunFd=$fdArg")
+                        LogManager.info(
+                            TAG,
+                            "Invoking ${formatSignature(twoArgMethod)} (tunFd=$fdArg, nativeTun=$hasTunInbound)"
+                        )
                         twoArgMethod.invoke(controller, configJson, fdArg)
                     }
                     oneArgMethod != null -> {
-                        Log.i(TAG, "Invoking ${formatSignature(oneArgMethod)} (no tunFd overload)")
+                        LogManager.warn(
+                            TAG,
+                            "No 2-arg startLoop(String, int) found; invoking ${formatSignature(oneArgMethod)} without tunFd"
+                        )
                         oneArgMethod.invoke(controller, configJson)
                     }
                     else -> {
@@ -184,19 +201,23 @@ class XrayEngineManager(private val context: Context) {
 
                 activeController = controller
                 activeEngineType = CoreBinaryType.LIBV2RAY
-                return CoreStartResult.Running(
-                    CoreBinaryType.LIBV2RAY,
+                val msg = if (hasTunInbound && twoArgMethod != null) {
+                    "Туннель активен (libv2ray TUN • FD $tunFd • :${XrayConfigGenerator.DEFAULT_SOCKS_PORT})"
+                } else {
                     "Туннель активен (libv2ray.aar • FD $tunFd)"
-                )
+                }
+                LogManager.info(TAG, msg)
+                return CoreStartResult.Running(CoreBinaryType.LIBV2RAY, msg)
             }
 
-            // Legacy fallback: Libv2ray.newV2RayPoint(handler, ...)
+            // Legacy fallback: Libv2ray.newV2RayPoint(V2RayVPNServiceSupportsSet, ...)
             val newPointMethod = libClass.methods.firstOrNull {
                 it.name == "newV2RayPoint" && it.parameterCount >= 1
             }
             if (newPointMethod != null) {
                 currentStep = "newV2RayPoint"
                 val handlerType = newPointMethod.parameterTypes[0]
+                LogManager.info(TAG, "Legacy V2RayVPNServiceSupportsSet=${handlerType.name} [${describeMethods(handlerType.methods)}]")
                 val proxy = createCallbackProxy(handlerType, onProtectFd)
                 val args = arrayOfNulls<Any?>(newPointMethod.parameterCount)
                 args[0] = proxy
@@ -204,7 +225,7 @@ class XrayEngineManager(private val context: Context) {
                     args[1] = false
                 }
                 val point = newPointMethod.invoke(null, *args)
-                    ?: return CoreStartResult.Failed("Ошибка запуска libv2ray: newV2RayPoint вернул null")
+                    ?: return CoreStartResult.Failed("Ошибка libv2ray [newV2RayPoint]: вернул null")
 
                 currentStep = "setConfigureFileContent"
                 point.javaClass.methods.firstOrNull {
@@ -225,17 +246,16 @@ class XrayEngineManager(private val context: Context) {
 
                 activeController = point
                 activeEngineType = CoreBinaryType.LIBV2RAY
-                return CoreStartResult.Running(
-                    CoreBinaryType.LIBV2RAY,
-                    "Туннель активен (V2RayPoint • FD $tunFd)"
-                )
+                val msg = "Туннель активен (V2RayPoint • FD $tunFd)"
+                LogManager.info(TAG, msg)
+                return CoreStartResult.Running(CoreBinaryType.LIBV2RAY, msg)
             }
 
             CoreStartResult.Failed("Неизвестный API libv2ray.aar (нет newCoreController/newV2RayPoint)")
         } catch (ex: Throwable) {
             val real = ex.unwrap()
             val detail = formatThrowable(real)
-            Log.e(TAG, "Failed to start libv2ray [$currentStep] -> $detail", real)
+            LogManager.error(TAG, "Ошибка libv2ray [$currentStep]", ex)
             if (real !== ex) {
                 Log.e(TAG, "Original wrapper [$currentStep]: ${ex.javaClass.name}", ex)
             }
@@ -257,10 +277,9 @@ class XrayEngineManager(private val context: Context) {
                 runJson.invoke(null, assetsDir.absolutePath, configJson)
                 activeController = clazz
                 activeEngineType = CoreBinaryType.LIBXRAY
-                return CoreStartResult.Running(
-                    CoreBinaryType.LIBXRAY,
-                    "Туннель активен (libxray.aar • FD $tunFd)"
-                )
+                val msg = "Туннель активен (libxray.aar • FD $tunFd)"
+                LogManager.info(TAG, msg)
+                return CoreStartResult.Running(CoreBinaryType.LIBXRAY, msg)
             }
 
             val runSimple = clazz.methods.firstOrNull {
@@ -271,17 +290,16 @@ class XrayEngineManager(private val context: Context) {
                 runSimple.invoke(null, configJson)
                 activeController = clazz
                 activeEngineType = CoreBinaryType.LIBXRAY
-                return CoreStartResult.Running(
-                    CoreBinaryType.LIBXRAY,
-                    "Туннель активен (libxray.aar • FD $tunFd)"
-                )
+                val msg = "Туннель активен (libxray.aar • FD $tunFd)"
+                LogManager.info(TAG, msg)
+                return CoreStartResult.Running(CoreBinaryType.LIBXRAY, msg)
             }
 
             CoreStartResult.Failed("Метод runXrayFromJSON не найден в libxray.aar")
         } catch (ex: Throwable) {
             val real = ex.unwrap()
             val detail = formatThrowable(real)
-            Log.e(TAG, "Failed to start libxray [$currentStep] -> $detail", real)
+            LogManager.error(TAG, "Ошибка libxray [$currentStep]", ex)
             CoreStartResult.Failed("Ошибка libxray [$currentStep]: $detail")
         }
     }
@@ -299,22 +317,23 @@ class XrayEngineManager(private val context: Context) {
                 "equals" -> proxy === args?.firstOrNull()
                 "toString" -> "PulseCoreCallbackHandler"
                 "startup" -> {
-                    Log.i(TAG, "libv2ray callback: startup()")
+                    LogManager.info(TAG, "callback: startup()")
                     defaultReturnValue(method.returnType)
                 }
                 "shutdown" -> {
-                    Log.i(TAG, "libv2ray callback: shutdown()")
+                    LogManager.info(TAG, "callback: shutdown()")
                     defaultReturnValue(method.returnType)
                 }
                 "onEmitStatus" -> {
                     val code = args?.getOrNull(0)
-                    val msg = args?.getOrNull(1)
-                    Log.i(TAG, "libv2ray status($code): $msg")
+                    val msg = args?.getOrNull(1)?.toString().orEmpty()
+                    LogManager.info(TAG, "libv2ray status($code): $msg")
                     defaultReturnValue(method.returnType)
                 }
                 "protect" -> {
                     val fd = (args?.getOrNull(0) as? Number)?.toInt() ?: -1
                     val ok = if (fd > 0) onProtectFd(fd) else false
+                    LogManager.info(TAG, "protect(fd=$fd) -> $ok")
                     when (method.returnType) {
                         java.lang.Boolean.TYPE, java.lang.Boolean::class.java -> ok
                         java.lang.Long.TYPE, java.lang.Long::class.java -> if (ok) 0L else 1L
@@ -322,7 +341,10 @@ class XrayEngineManager(private val context: Context) {
                         else -> null
                     }
                 }
-                else -> defaultReturnValue(method.returnType)
+                else -> {
+                    LogManager.info(TAG, "callback: ${method.name}(${args?.joinToString() ?: ""})")
+                    defaultReturnValue(method.returnType)
+                }
             }
         }
     }
@@ -338,10 +360,6 @@ class XrayEngineManager(private val context: Context) {
         else -> null
     }
 
-    /**
-     * Queries real cumulative downlink/uplink bytes directly from libv2ray.aar when available.
-     * Returns Pair(downlinkBytes, uplinkBytes) or null if unsupported by the active core.
-     */
     fun queryStats(tag: String = "proxy"): Pair<Long, Long>? {
         val controller = activeController ?: return null
         if (activeEngineType != CoreBinaryType.LIBV2RAY) return null
@@ -357,6 +375,7 @@ class XrayEngineManager(private val context: Context) {
 
     fun stopCore() {
         val controller = activeController ?: return
+        LogManager.info(TAG, "Stopping core ($activeEngineType)...")
         runCatching {
             when (activeEngineType) {
                 CoreBinaryType.LIBV2RAY -> {
@@ -372,9 +391,9 @@ class XrayEngineManager(private val context: Context) {
                 }
                 CoreBinaryType.NONE -> Unit
             }
+            LogManager.info(TAG, "Core stopped cleanly")
         }.onFailure { err ->
-            val root = unwrapThrowable(err)
-            Log.w(TAG, "Error stopping core: ${formatThrowable(root)}", root)
+            LogManager.error(TAG, "Error stopping core", err)
         }
         activeController = null
         activeEngineType = CoreBinaryType.NONE
@@ -397,27 +416,25 @@ class XrayEngineManager(private val context: Context) {
                             tmpFile.copyTo(outFile, overwrite = true)
                             tmpFile.delete()
                         }
-                        Log.i(TAG, "Copied asset $fileName -> ${outFile.absolutePath} (${outFile.length()} bytes)")
+                        LogManager.info(TAG, "Copied $fileName (${outFile.length()} B)")
                     } else {
                         tmpFile.delete()
-                        Log.w(TAG, "Asset $fileName copied with 0 bytes")
+                        LogManager.warn(TAG, "Asset $fileName is 0 bytes")
                     }
                 }.onFailure { err ->
                     tmpFile.delete()
-                    Log.w(TAG, "Asset $fileName not found or failed to copy: ${formatThrowable(err)}")
+                    LogManager.warn(TAG, "Asset $fileName unavailable: ${formatThrowable(err)}")
                 }
             } else {
-                Log.d(TAG, "Geo asset ready: ${outFile.absolutePath} (${outFile.length()} bytes)")
+                LogManager.info(TAG, "Geo asset OK: $fileName (${outFile.length()} B)")
             }
         }
         return targetDir
     }
 
-    private fun assetExists(fileName: String): Boolean {
-        return runCatching {
-            context.assets.open(fileName).use { true }
-        }.getOrDefault(false)
-    }
+    private fun assetExists(fileName: String): Boolean = runCatching {
+        context.assets.open(fileName).use { true }
+    }.getOrDefault(false)
 
     private fun isNumericType(type: Class<*>): Boolean =
         type == java.lang.Integer.TYPE ||

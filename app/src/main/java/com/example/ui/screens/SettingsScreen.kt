@@ -22,11 +22,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Api
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.ViewAgenda
@@ -44,7 +46,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.vpn.LogManager
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,10 +81,13 @@ fun SettingsScreen(
     onSelectUserAgent: (UserAgentProfile) -> Unit,
     onExportBackup: () -> Unit,
     onOpenImportBackup: () -> Unit,
+    onOpenLogs: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val semantic = PulseTheme.semantic
     val context = androidx.compose.ui.platform.LocalContext.current
+    val logs by LogManager.logs.collectAsStateWithLifecycle()
+    val errorCount = logs.count { LogManager.isErrorLine(it) }
 
     Column(
         modifier = modifier
@@ -410,6 +418,77 @@ fun SettingsScreen(
                     checked = state.settings.compactCards,
                     onCheckedChange = onToggleCompact,
                     testTag = "settings_compact",
+                )
+            }
+        }
+
+        // Real-time Diagnostics Log Console entry
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = semantic.surfaceContainer,
+            tonalElevation = 1.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .clickable(onClick = onOpenLogs)
+                .testTag("open_logs_button"),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        width = 1.dp,
+                        color = if (errorCount > 0) MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                        else semantic.outlineSubtle,
+                        shape = RoundedCornerShape(24.dp),
+                    )
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            if (errorCount > 0) MaterialTheme.colorScheme.errorContainer
+                            else MaterialTheme.colorScheme.primaryContainer
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Terminal,
+                        contentDescription = null,
+                        tint = if (errorCount > 0) MaterialTheme.colorScheme.onErrorContainer
+                        else MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Журнал логов",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = if (logs.isEmpty()) {
+                            "Этапы VPN, TUN FD, protect() и вывод ядра"
+                        } else if (errorCount > 0) {
+                            "Строк: ${logs.size} • Ошибок: $errorCount"
+                        } else {
+                            "Строк: ${logs.size} • Без ошибок"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (errorCount > 0) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = "Открыть журнал логов",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }

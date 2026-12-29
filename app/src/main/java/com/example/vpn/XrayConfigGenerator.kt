@@ -13,6 +13,11 @@ import org.json.JSONObject
  */
 object XrayConfigGenerator {
 
+    const val DEFAULT_SOCKS_PORT = 10808
+    const val DEFAULT_HTTP_PORT = 10809
+    const val DEFAULT_MTU = 1500
+    const val TUN_INTERFACE_NAME = "xray0"
+
     fun dnsBootstrapIp(provider: DohProvider): String = when (provider) {
         DohProvider.CLOUDFLARE -> "1.1.1.1"
         DohProvider.GOOGLE -> "8.8.8.8"
@@ -42,13 +47,15 @@ object XrayConfigGenerator {
     fun generate(
         server: ServerNode,
         routing: RoutingConfig,
-        socksPort: Int = 10808,
-        httpPort: Int = 10809,
+        socksPort: Int = DEFAULT_SOCKS_PORT,
+        httpPort: Int = DEFAULT_HTTP_PORT,
         includeGeoRules: Boolean = true,
+        includeTunInbound: Boolean = true,
+        logLevel: String = "warning",
     ): String {
         val root = JSONObject()
 
-        root.put("log", JSONObject().put("loglevel", "warning"))
+        root.put("log", JSONObject().put("loglevel", logLevel))
         root.put("stats", JSONObject())
         root.put(
             "policy",
@@ -60,9 +67,9 @@ object XrayConfigGenerator {
             )
         )
         root.put("dns", buildDnsBlock(routing, includeGeoRules))
-        root.put("inbounds", buildInboundsBlock(socksPort, httpPort))
+        root.put("inbounds", buildInboundsBlock(socksPort, httpPort, includeTunInbound))
         root.put("outbounds", buildOutboundsBlock(server))
-        root.put("routing", buildRoutingBlock(routing, includeGeoRules))
+        root.put("routing", buildRoutingBlock(routing, includeGeoRules, includeTunInbound))
 
         return root.toString(2)
     }
@@ -87,11 +94,36 @@ object XrayConfigGenerator {
             .put("queryStrategy", "UseIPv4")
     }
 
-    private fun buildInboundsBlock(socksPort: Int, httpPort: Int): JSONArray {
+    private fun buildInboundsBlock(
+        socksPort: Int,
+        httpPort: Int,
+        includeTunInbound: Boolean,
+    ): JSONArray {
+        val inbounds = JSONArray()
+
         val sniffing = JSONObject()
             .put("enabled", true)
             .put("destOverride", JSONArray().put("http").put("tls").put("quic"))
             .put("routeOnly", false)
+
+        // Native Xray TUN inbound: AndroidLibXrayLite v26.12.22 sets env xray.tun.fd
+        // inside CoreController.startLoop(configJson, tunFd), so Xray reads raw IP packets
+        // directly from VpnService's ParcelFileDescriptor without an external tun2socks binary.
+        if (includeTunInbound) {
+            val tun = JSONObject()
+                .put("tag", "tun")
+                .put("port", 0)
+                .put("protocol", "tun")
+                .put(
+                    "settings",
+                    JSONObject()
+                        .put("name", TUN_INTERFACE_NAME)
+                        .put("mtu", DEFAULT_MTU)
+                        .put("userLevel", 8)
+                )
+                .put("sniffing", sniffing)
+            inbounds.put(tun)
+        }
 
         val socks = JSONObject()
             .put("tag", "socks")
@@ -106,6 +138,7 @@ object XrayConfigGenerator {
                     .put("userLevel", 8)
             )
             .put("sniffing", sniffing)
+        inbounds.put(socks)
 
         val http = JSONObject()
             .put("tag", "http")
@@ -113,8 +146,9 @@ object XrayConfigGenerator {
             .put("listen", "127.0.0.1")
             .put("protocol", "http")
             .put("settings", JSONObject().put("userLevel", 8))
+        inbounds.put(http)
 
-        return JSONArray().put(socks).put(http)
+        return inbounds
     }
 
     private fun buildOutboundsBlock(server: ServerNode): JSONArray {
@@ -218,11 +252,29 @@ object XrayConfigGenerator {
             .put("protocol", "blackhole")
             .put("settings", JSONObject().put("response", JSONObject().put("type", "http")))
 
-        return JSONArray().put(proxy).put(direct).put(block)
+        val dnsOut = JSONObject()
+            .put("tag", "dns-out")
+            .put("protocol", "dns")
+
+        return JSONArray().put(proxy).put(direct).put(block).put(dnsOut)
     }
 
-    private fun buildRoutingBlock(routing: RoutingConfig, includeGeoRules: Boolean): JSONObject {
+    private fun buildRoutingBlock(
+        routing: RoutingConfig,
+        includeGeoRules: Boolean,
+        includeTunInbound: Boolean,
+    ): JSONObject {
         val rules = JSONArray()
+
+        if (includeTunInbound) {
+            rules.put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("inboundTag", JSONArray().put("tun"))
+                    .put("port", "53")
+                    .put("outboundTag", "dns-out")
+            )
+        }
 
         if (routing.blockAds && includeGeoRules) {
             rules.put(

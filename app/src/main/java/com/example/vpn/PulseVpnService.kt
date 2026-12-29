@@ -13,7 +13,6 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.MainActivity
@@ -49,6 +48,7 @@ data class VpnServiceState(
     val activeServerId: String? = null,
     val activeServerName: String = "",
     val tunEstablished: Boolean = false,
+    val tunFd: Int = -1,
     val coreBinaryType: CoreBinaryType = CoreBinaryType.NONE,
     val coreEngineActive: Boolean = false,
     val statusDetailRu: String = "",
@@ -89,13 +89,14 @@ class PulseVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                LogManager.info(TAG, "ACTION_STOP received")
                 stopTunnel()
                 return START_NOT_STICKY
             }
             ACTION_START -> {
                 val request = VpnRuntimeConfigHolder.pendingRequest
                 if (request == null) {
-                    Log.w(TAG, "ACTION_START received without pending VpnTunnelRequest")
+                    LogManager.warn(TAG, "ACTION_START received without pending VpnTunnelRequest")
                     _serviceState.update {
                         it.copy(
                             status = ConnectionStatus.ERROR,
@@ -114,9 +115,9 @@ class PulseVpnService : VpnService() {
 
     private fun startTunnel(request: VpnTunnelRequest) {
         activeServerName = "${request.serverFlag} ${request.serverName}".trim()
-        promoteToForeground(
-            contentText = "Подключение к $activeServerName...",
-        )
+        promoteToForeground(contentText = "Подключение к $activeServerName...")
+        LogManager.startLogcatCapture(serviceScope)
+        LogManager.info(TAG, "=== CONNECT: $activeServerName ===")
 
         _serviceState.update {
             it.copy(
@@ -124,6 +125,7 @@ class PulseVpnService : VpnService() {
                 activeServerId = request.serverId,
                 activeServerName = request.serverName,
                 tunEstablished = false,
+                tunFd = -1,
                 coreEngineActive = false,
                 coreBinaryType = engineManager.detectBinary(),
                 statusDetailRu = "Создание TUN-интерфейса...",
@@ -136,30 +138,36 @@ class PulseVpnService : VpnService() {
 
         serviceScope.launch {
             try {
-                // Close any previous descriptor before establishing a new tunnel
-                closeTunQuietly()
+                // Stop Xray BEFORE closing previous TUN FD so Go never reads a closed descriptor
                 engineManager.stopCore()
+                closeTunQuietly()
 
+                val dnsIp = request.dnsServerIp.trim().ifBlank { "1.1.1.1" }
                 val builder = Builder()
                     .setSession(request.serverName.take(32))
-                    .setMtu(1500)
+                    .setMtu(XrayConfigGenerator.DEFAULT_MTU)
                     .addAddress(TUN_ADDRESS, TUN_PREFIX)
                     .addRoute("0.0.0.0", 0)
-                    .addDnsServer(request.dnsServerIp)
+                    .addDnsServer(dnsIp)
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     builder.setMetered(false)
                 }
 
                 applySplitTunneling(builder, request)
+                LogManager.info(
+                    TAG,
+                    "TUN Builder: addr=$TUN_ADDRESS/$TUN_PREFIX, route=0.0.0.0/0, dns=$dnsIp, mtu=${XrayConfigGenerator.DEFAULT_MTU}"
+                )
 
                 val pfd = builder.establish()
                 if (pfd == null) {
-                    Log.e(TAG, "VpnService.Builder.establish() returned null")
+                    LogManager.error(TAG, "VpnService.Builder.establish() returned null")
                     _serviceState.update {
                         it.copy(
                             status = ConnectionStatus.ERROR,
                             tunEstablished = false,
+                            tunFd = -1,
                             coreEngineActive = false,
                             statusDetailRu = "Система отклонила создание VPN-интерфейса",
                         )
@@ -170,11 +178,16 @@ class PulseVpnService : VpnService() {
 
                 tunInterface = pfd
                 val tunFd = pfd.fd
+                LogManager.info(TAG, "TUN established: fd=$tunFd (passed to libv2ray as xray.tun.fd)")
 
                 val coreResult = engineManager.startCore(
                     configJson = request.configJson,
                     tunFd = tunFd,
-                    onProtectFd = { fd -> protect(fd) },
+                    onProtectFd = { fd ->
+                        val protected = protect(fd)
+                        LogManager.info(TAG, "VpnService.protect(fd=$fd) -> $protected")
+                        protected
+                    },
                 )
                 val nowElapsed = SystemClock.elapsedRealtime()
 
@@ -182,12 +195,13 @@ class PulseVpnService : VpnService() {
                     is CoreStartResult.Running -> Triple(true, coreResult.engine, coreResult.messageRu)
                     is CoreStartResult.TunOnly -> Triple(false, CoreBinaryType.NONE, coreResult.messageRu)
                     is CoreStartResult.Failed -> {
-                        Log.e(TAG, "Xray engine start failed: ${coreResult.errorRu}")
+                        LogManager.error(TAG, "Xray engine start failed: ${coreResult.errorRu}")
                         closeTunQuietly()
                         _serviceState.update {
                             it.copy(
                                 status = ConnectionStatus.ERROR,
                                 tunEstablished = false,
+                                tunFd = -1,
                                 coreEngineActive = false,
                                 statusDetailRu = coreResult.errorRu,
                             )
@@ -203,6 +217,7 @@ class PulseVpnService : VpnService() {
                         activeServerId = request.serverId,
                         activeServerName = request.serverName,
                         tunEstablished = true,
+                        tunFd = tunFd,
                         coreBinaryType = coreType,
                         coreEngineActive = coreActive,
                         statusDetailRu = detail,
@@ -212,15 +227,15 @@ class PulseVpnService : VpnService() {
 
                 startTrafficStatsLoop()
             } catch (ex: Throwable) {
-                val root = XrayEngineManager.unwrapThrowable(ex)
-                val detail = XrayEngineManager.formatThrowable(root)
-                Log.e(TAG, "Failed to start VPN tunnel -> $detail", root)
-                closeTunQuietly()
+                val detail = XrayEngineManager.formatThrowable(ex)
+                LogManager.error(TAG, "Failed to start VPN tunnel", ex)
                 engineManager.stopCore()
+                closeTunQuietly()
                 _serviceState.update {
                     it.copy(
                         status = ConnectionStatus.ERROR,
                         tunEstablished = false,
+                        tunFd = -1,
                         coreEngineActive = false,
                         statusDetailRu = "Ошибка VPN: $detail",
                     )
@@ -239,28 +254,45 @@ class PulseVpnService : VpnService() {
         when (request.splitTunnelMode) {
             SplitTunnelMode.BYPASS -> {
                 // Always exclude ourselves to prevent infinite VPN routing loop
-                runCatching { builder.addDisallowedApplication(packageName) }
+                val excludedSelf = runCatching {
+                    builder.addDisallowedApplication(packageName)
+                    true
+                }.getOrDefault(false)
+                var excludedCount = 0
                 validPackages.forEach { pkg ->
                     try {
                         builder.addDisallowedApplication(pkg)
+                        excludedCount++
                     } catch (_: PackageManager.NameNotFoundException) {
-                        Log.d(TAG, "Skipping uninstalled package for bypass: $pkg")
+                        // Skip uninstalled package
                     }
                 }
+                LogManager.info(
+                    TAG,
+                    "Split mode=BYPASS: selfExcluded=$excludedSelf ($packageName), bypassedApps=$excludedCount"
+                )
             }
             SplitTunnelMode.ONLY_VPN -> {
-                var addedAny = false
+                var addedCount = 0
                 validPackages.forEach { pkg ->
                     try {
                         builder.addAllowedApplication(pkg)
-                        addedAny = true
+                        addedCount++
                     } catch (_: PackageManager.NameNotFoundException) {
-                        Log.d(TAG, "Skipping uninstalled package for allowlist: $pkg")
+                        // Skip uninstalled package
                     }
                 }
-                if (!addedAny) {
-                    // Fallback to full tunnel excluding self if no selected apps are installed
-                    runCatching { builder.addDisallowedApplication(packageName) }
+                if (addedCount == 0) {
+                    val excludedSelf = runCatching {
+                        builder.addDisallowedApplication(packageName)
+                        true
+                    }.getOrDefault(false)
+                    LogManager.warn(
+                        TAG,
+                        "Split mode=ONLY_VPN: no installed packages matched; fallback to full tunnel (selfExcluded=$excludedSelf)"
+                    )
+                } else {
+                    LogManager.info(TAG, "Split mode=ONLY_VPN: allowedApps=$addedCount (self implicitly excluded)")
                 }
             }
         }
@@ -272,7 +304,7 @@ class PulseVpnService : VpnService() {
             return dl to ul
         }
 
-        // 2. Otherwise read per-UID bytes for this process (no TUN + physical double counting)
+        // 2. Otherwise read per-UID bytes for this process (avoids TUN + physical double counting)
         val uid = android.os.Process.myUid()
         val uidRx = TrafficStats.getUidRxBytes(uid)
         val uidTx = TrafficStats.getUidTxBytes(uid)
@@ -295,6 +327,7 @@ class PulseVpnService : VpnService() {
         lastRxBytes = initialRx
         lastTxBytes = initialTx
         var lastTimestampMs = SystemClock.elapsedRealtime()
+        var loggedFirstFlow = false
 
         telemetryJob = serviceScope.launch {
             while (isActive && _serviceState.value.status == ConnectionStatus.CONNECTED) {
@@ -316,6 +349,14 @@ class PulseVpnService : VpnService() {
                 val totalRx = (currRx - startRxBytes).coerceAtLeast(0L)
                 val totalTx = (currTx - startTxBytes).coerceAtLeast(0L)
 
+                if (!loggedFirstFlow && (totalRx > 0L || totalTx > 0L)) {
+                    loggedFirstFlow = true
+                    LogManager.info(
+                        TAG,
+                        "First tunnel traffic detected: RX=$totalRx B, TX=$totalTx B"
+                    )
+                }
+
                 _serviceState.update {
                     it.copy(
                         rxKbps = rxKbps,
@@ -333,10 +374,12 @@ class PulseVpnService : VpnService() {
     }
 
     private fun stopTunnel() {
+        LogManager.info(TAG, "=== DISCONNECT ===")
         telemetryJob?.cancel()
         telemetryJob = null
         engineManager.stopCore()
         closeTunQuietly()
+        LogManager.stopLogcatCapture()
         _serviceState.update {
             VpnServiceState(
                 status = ConnectionStatus.DISCONNECTED,
@@ -348,7 +391,12 @@ class PulseVpnService : VpnService() {
     }
 
     private fun closeTunQuietly() {
-        runCatching { tunInterface?.close() }
+        val existing = tunInterface
+        if (existing != null) {
+            runCatching { existing.close() }
+                .onFailure { LogManager.warn(TAG, "Error closing TUN FD: ${it.message}") }
+            LogManager.info(TAG, "TUN interface closed")
+        }
         tunInterface = null
     }
 
@@ -433,6 +481,7 @@ class PulseVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        LogManager.warn(TAG, "VPN permission revoked by system (onRevoke)")
         stopTunnel()
         super.onRevoke()
     }
@@ -441,6 +490,7 @@ class PulseVpnService : VpnService() {
         telemetryJob?.cancel()
         engineManager.stopCore()
         closeTunQuietly()
+        LogManager.stopLogcatCapture()
         serviceScope.cancel()
         super.onDestroy()
     }
