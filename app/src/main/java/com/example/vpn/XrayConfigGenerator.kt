@@ -132,14 +132,15 @@ object XrayConfigGenerator {
         val serviceName = server.serviceName.trim().ifBlank { "grpc" }
         val xhttpMode = server.xhttpMode.trim().ifBlank { "auto" }
 
-        val userObj = JSONObject()
+        val vlessSettings = JSONObject()
+            .put("address", address)
+            .put("port", server.port.coerceIn(1, 65535))
             .put("id", uuid)
             .put("encryption", "none")
-            .put("level", 8)
 
         // Xray-core only permits XTLS Vision flow over TCP with TLS or REALITY
         if (flow.isNotEmpty() && transport == "tcp" && (security == "reality" || security == "tls")) {
-            userObj.put("flow", flow)
+            vlessSettings.put("flow", flow)
         }
 
         val streamSettings = JSONObject()
@@ -203,18 +204,7 @@ object XrayConfigGenerator {
         val proxy = JSONObject()
             .put("tag", "proxy")
             .put("protocol", "vless")
-            .put(
-                "settings",
-                JSONObject().put(
-                    "vnext",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("address", address)
-                            .put("port", server.port.coerceIn(1, 65535))
-                            .put("users", JSONArray().put(userObj))
-                    )
-                )
-            )
+            .put("settings", vlessSettings)
             .put("streamSettings", streamSettings)
             .put("mux", JSONObject().put("enabled", false))
 
