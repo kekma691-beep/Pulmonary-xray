@@ -233,13 +233,13 @@ class XrayEngineManager(private val context: Context) {
 
             CoreStartResult.Failed("Неизвестный API libv2ray.aar (нет newCoreController/newV2RayPoint)")
         } catch (ex: Throwable) {
-            val root = unwrapThrowable(ex)
-            val detail = formatThrowable(root)
-            Log.e(TAG, "Failed to start libv2ray at step [$currentStep] -> $detail", root)
-            if (root !== ex) {
-                Log.e(TAG, "Original reflection wrapper at step [$currentStep]: ${ex.javaClass.name}", ex)
+            val real = ex.unwrap()
+            val detail = formatThrowable(real)
+            Log.e(TAG, "Failed to start libv2ray [$currentStep] -> $detail", real)
+            if (real !== ex) {
+                Log.e(TAG, "Original wrapper [$currentStep]: ${ex.javaClass.name}", ex)
             }
-            CoreStartResult.Failed("Ошибка libv2ray ($currentStep): $detail")
+            CoreStartResult.Failed("Ошибка libv2ray [$currentStep]: $detail")
         }
     }
 
@@ -279,10 +279,10 @@ class XrayEngineManager(private val context: Context) {
 
             CoreStartResult.Failed("Метод runXrayFromJSON не найден в libxray.aar")
         } catch (ex: Throwable) {
-            val root = unwrapThrowable(ex)
-            val detail = formatThrowable(root)
-            Log.e(TAG, "Failed to start libxray at step [$currentStep] -> $detail", root)
-            CoreStartResult.Failed("Ошибка libxray ($currentStep): $detail")
+            val real = ex.unwrap()
+            val detail = formatThrowable(real)
+            Log.e(TAG, "Failed to start libxray [$currentStep] -> $detail", real)
+            CoreStartResult.Failed("Ошибка libxray [$currentStep]: $detail")
         }
     }
 
@@ -454,27 +454,30 @@ class XrayEngineManager(private val context: Context) {
         private const val TAG = "XrayEngineManager"
         private const val ASSETS_DIR_NAME = "xray_assets"
 
-        fun unwrapThrowable(error: Throwable): Throwable {
-            var current: Throwable = error
-            var depth = 0
-            while (depth < 6) {
-                val next = when (current) {
-                    is InvocationTargetException -> current.targetException ?: current.cause
-                    is UndeclaredThrowableException -> current.undeclaredThrowable ?: current.cause
-                    else -> break
-                }
-                if (next == null || next === current) break
-                current = next
-                depth++
-            }
-            return current
-        }
+        fun unwrapThrowable(error: Throwable): Throwable = error.unwrap()
 
         fun formatThrowable(error: Throwable): String {
-            val root = unwrapThrowable(error)
-            val cls = root.javaClass.simpleName.ifBlank { root.javaClass.name }
-            val msg = root.message?.trim().orEmpty()
-            return if (msg.isNotEmpty()) "$cls: $msg" else cls
+            val real = error.unwrap()
+            val cls = real.javaClass.simpleName.ifBlank { real.javaClass.name }
+            val msg = real.message?.trim()?.takeIf { it.isNotEmpty() }
+                ?: real.stackTraceToString().take(200)
+            return "$cls: $msg"
         }
     }
+}
+
+fun Throwable.unwrap(): Throwable {
+    var t: Throwable = this
+    var depth = 0
+    while (depth < 8) {
+        val next = when (t) {
+            is InvocationTargetException -> t.targetException ?: t.cause
+            is UndeclaredThrowableException -> t.undeclaredThrowable ?: t.cause
+            else -> null
+        }
+        if (next == null || next === t) break
+        t = next
+        depth++
+    }
+    return t
 }
