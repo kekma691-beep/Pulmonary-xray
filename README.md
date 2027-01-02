@@ -23,7 +23,7 @@
 * **Live Monitor & Logs:** Real-time traffic speed graph, IP checker, and built-in core log console.
 
 ### 📥 Download
-Get the latest APK from the **[Releases](https://github.com)** page.
+Get the latest APK from the **[Releases](https://github.com/kekma691-beep/Pulmonary-xray/releases)** page.
 
 ---
 
@@ -41,4 +41,4 @@ Get the latest APK from the **[Releases](https://github.com)** page.
 * **Монитор трафика и логи:** Живой график скорости, проверка текущего IP и встроенная консоль логов ядра.
 
 ### 📥 Скачать
-Актуальный APK-файл доступен в разделе **[Releases](https://github.com)**.
+Актуальный APK-файл доступен в разделе **[Releases](https://github.com/kekma691-beep/Pulmonary-xray/releases)**.
